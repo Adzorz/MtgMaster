@@ -40,6 +40,14 @@
   .cmd{display:flex;gap:12px;flex-wrap:wrap}
   .cmd img{width:200px;border-radius:10px}
   .err{color:#ff8a8a}
+  .scores{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .score{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+  .score .big{font-size:34px;font-weight:700;line-height:1.1}
+  .score .big small{font-size:15px;color:var(--mute);font-weight:400}
+  .brk{border-color:var(--accent)}
+  .brk .big{font-size:24px;font-weight:700}
+  ul.tight{margin:6px 0;padding-left:20px}
+  ul.tight li{margin:3px 0}
   .sugg{background:var(--panel);border-radius:8px;margin-top:4px}
   .sugg:not(:empty){border:1px solid var(--line)}
   .sugg .sg{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;white-space:normal;background:transparent}
@@ -73,7 +81,7 @@ const CATS = {
 };
 const TARGETS = {lands:36, ramp:10, draw:10, removal:8, wipes:3};
 const LABELS  = {lands:'Lands', ramp:'Ramp', draw:'Card draw', removal:'Removal', wipes:'Board wipes', other:'Other'};
-const TABS = [['commander','Commander'],['discover','Discover'],['deck','Deck'],['checklist','Checklist'],['community','Other builds']];
+const TABS = [['commander','Commander'],['discover','Discover'],['deck','Deck'],['rating','Rating'],['checklist','Checklist'],['community','Other builds']];
 
 // ---------- Saved data (stays in your browser) ----------
 function newDeck(name){ return {id:Date.now()+Math.random(), name, commander:null, theme:'', cards:[]}; }
@@ -108,7 +116,7 @@ function suggHTML(){
 function pickCommander(c){
   if(!c) return;
   const d = deck();
-  d.commander = {name:c.name,type:c.type_line,img:(c.image_uris||(c.card_faces&&c.card_faces[0].image_uris)||{}).normal||imgOf(c),ci:c.color_identity||[]};
+  d.commander = {name:c.name,type:c.type_line,img:(c.image_uris||(c.card_faces&&c.card_faces[0].image_uris)||{}).normal||imgOf(c),ci:c.color_identity||[],txt:oracleOf(c),cmc:c.cmc||0};
   if(d.name==='My first deck'||/^New deck/.test(d.name)) d.name=c.name.split(' // ')[0]+' deck';
   cmdResults=[]; suggCards=[]; cmdText=''; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; msg=''; save(); render();
 }
@@ -126,8 +134,9 @@ function onType(text){
   }, 250);
 }
 const imgOf = c => (c.image_uris || (c.card_faces&&c.card_faces[0].image_uris) || {}).small || '';
+const oracleOf = c => c.oracle_text || (c.card_faces||[]).map(f=>f.oracle_text||'').join(' // ');
 const slim = (c, cat) => ({
-  name:c.name, type:c.type_line||'', img:imgOf(c), rank:c.edhrec_rank||null,
+  name:c.name, type:c.type_line||'', img:imgOf(c), rank:c.edhrec_rank||null, txt:oracleOf(c), cmc:c.cmc||0,
   price:c.prices&&c.prices.usd?parseFloat(c.prices.usd):null, cat:inferCat(c.type_line||'',cat),
   owned:false, qty:1
 });
@@ -153,7 +162,7 @@ function renderNav(){
 }
 function render(){
   renderNav();
-  const v = {commander:vCommander, discover:vDiscover, deck:vDeck, checklist:vChecklist, community:vCommunity}[view];
+  const v = {commander:vCommander, discover:vDiscover, deck:vDeck, rating:vRating, checklist:vChecklist, community:vCommunity}[view];
   $('#view').innerHTML = v();
 }
 
@@ -297,6 +306,188 @@ function vCommunity(){
   return html;
 }
 
+// ---------- Rating (bracket + effectiveness + synergy) ----------
+// Bracket names/limits follow the Commander Brackets beta update of 14 Dec 2026.
+const BR = {
+  1:['Exhibition','Theme-first and very casual. No Game Changers, two-card combos, multiple extra turns or mass land denial.'],
+  2:['Battlecruiser','Slower, incremental games. No Game Changers, two-card combos, multiple extra turns or mass land denial.'],
+  3:['Clash','More power and disruption. Up to 3 Game Changers (none of them permanent fast mana), no two-card combos, no multiple extra turns, no mass land denial.'],
+  4:['High-Power','Explosive, well-tuned decks. Up to 6 Game Changers (up to 3 permanent fast mana). Combos and extra turns allowed. No mass land denial.'],
+  5:['Unlimited','No restrictions. Includes cEDH, but is not limited to it.']
+};
+// Permanent fast mana Game Changers (approximate list, used for the Bracket 3/4 limits)
+const FAST = new Set(['Ancient Tomb','Chrome Mox','Grim Monolith','Mana Vault','Mana Crypt','Mox Diamond','Mox Opal','Mox Amber','Gemstone Caverns']);
+const MLD = new Set(['Armageddon','Ravages of War','Catastrophe','Jokulhaups','Obliterate','Decree of Annihilation','Devastation','Ruination','Cataclysm','Tectonic Break','Global Ruin']);
+const THEMES = [
+  {k:'+1/+1 counters', re:/\+1\/\+1 counter|proliferate/},
+  {k:'Tokens', re:/create (a|an|two|three|four|x|\d+)[^.]*token|populate/},
+  {k:'Sacrifice / death triggers', re:/sacrifice|dies\b|whenever .* dies/},
+  {k:'Graveyard', re:/graveyard|\bmill\b|surveil|flashback|escape/},
+  {k:'Reanimation', re:/return [^.]*from (your|a) graveyard to the battlefield/},
+  {k:'Lifegain', re:/gain \d+ life|gains? life|lifelink/},
+  {k:'Artifacts', re:/artifact|treasure|clue|food/},
+  {k:'Enchantments', re:/enchantment|constellation|aura/},
+  {k:'Spells matter', re:/instant or sorcery|whenever you cast|noncreature spell/},
+  {k:'Enter-the-battlefield / blink', re:/enters the battlefield|enters under|exile [^.]*then return/},
+  {k:'Landfall / lands', re:/landfall|land enters|additional land|put [^.]*land card/},
+  {k:'Equipment / auras', re:/equip|attach/},
+  {k:'Combat triggers', re:/whenever [^.]*attacks|attacking creature|combat damage to a player/},
+];
+let gcSet = null;
+let rate = {key:'', loading:false, error:'', res:null};
+
+async function loadGC(){
+  if(gcSet) return;
+  try{ const c=JSON.parse(localStorage.getItem('mtggc')); if(c && c.n && c.n.length && Date.now()-c.t<6048e5){ gcSet=new Set(c.n); return; } }catch(e){}
+  let url = '/cards/search?q='+encodeURIComponent('is:gamechanger')+'&unique=cards', names=[];
+  while(url){ const r = await sf(url); (r.data||[]).forEach(x=>names.push(x.name)); url = r.has_more ? r.next_page : null; }
+  if(!names.length) throw new Error("Couldn't load the Game Changers list from Scryfall.");
+  gcSet = new Set(names);
+  try{ localStorage.setItem('mtggc', JSON.stringify({t:Date.now(), n:names})); }catch(e){}
+}
+// Older saved cards don't have rules text yet: fetch it once.
+async function enrich(d){
+  const need = d.cards.filter(c=>c.txt===undefined).map(c=>c.name);
+  if(d.commander && d.commander.txt===undefined) need.push(d.commander.name);
+  for(let i=0;i<need.length;i+=75){
+    const chunk = need.slice(i,i+75);
+    const r = await sf('/cards/collection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifiers:chunk.map(n=>({name:n}))})});
+    for(const c of r.data||[]){
+      const t = oracleOf(c);
+      d.cards.filter(x=>x.name===c.name).forEach(x=>{ x.txt=t; x.cmc=c.cmc||0; x.rank=x.rank||c.edhrec_rank||null; });
+      if(d.commander && d.commander.name===c.name){ d.commander.txt=t; d.commander.cmc=c.cmc||0; }
+    }
+    (r.not_found||[]).forEach(n=>{ d.cards.filter(x=>x.name===n.name).forEach(x=>{x.txt='';x.cmc=0;}); if(d.commander&&d.commander.name===n.name){d.commander.txt='';} });
+  }
+  if(need.length) save();
+}
+function classify(c){
+  if(c.cat && c.cat!=='other') return c.cat;
+  const t=(c.txt||'').toLowerCase();
+  if(/Land/.test(c.type||'')) return 'lands';
+  if(/(destroy|exile) all (creatures|nonland|permanents|artifacts|enchantments)|all creatures get -/.test(t)) return 'wipes';
+  if(/\{t\}: add|add \{[wubrgc]|search your library for (a|up to \w+) (basic )?lands?|put a land card/.test(t)) return 'ramp';
+  if(/draws? (a|two|three|four|x|\d+) cards?/.test(t)) return 'draw';
+  if(/(destroy|exile) target|deals? \d+ damage to (any target|target creature)|counter target spell|return target [^.]* to its owner's hand/.test(t)) return 'removal';
+  return 'other';
+}
+const median = a => { const s=a.slice().sort((x,y)=>x-y), m=s.length>>1; return s.length? (s.length%2?s[m]:(s[m-1]+s[m])/2) : null; };
+const r1 = x => Math.round(x*10)/10;
+const clamp = (x,a,b) => Math.max(a,Math.min(b,x));
+
+function compute(d){
+  const cards=d.cards, n=total(d), q=c=>c.qty||1;
+  const sum = f => cards.filter(f).reduce((a,c)=>a+q(c),0);
+  const kind = new Map(cards.map(c=>[c,classify(c)]));
+  const have = {}; ['lands','ramp','draw','removal','wipes'].forEach(k=>have[k]=sum(c=>kind.get(c)===k));
+  const nonland = cards.filter(c=>kind.get(c)!=='lands');
+
+  // ----- Bracket -----
+  const gcAll = cards.concat(d.commander?[{name:d.commander.name,qty:1}]:[]).filter(c=>gcSet.has(c.name));
+  const gcN = gcAll.reduce((a,c)=>a+q(c),0);
+  const fastN = gcAll.filter(c=>FAST.has(c.name)).reduce((a,c)=>a+q(c),0);
+  const extra = cards.filter(c=>/extra turn/i.test(c.txt||''));
+  const mld = cards.filter(c=>MLD.has(c.name) || /(destroy|exile|sacrifice) (all|each|every) (nonbasic )?lands?\b/i.test(c.txt||''));
+  const tutors = nonland.filter(c=>/search your library for/i.test(c.txt||'') && !/basic land|land card|a land|forest|plains|island|swamp|mountain/i.test(c.txt||''));
+  let b=2, why=[];
+  if(gcN>0){ b=Math.max(b,3); why.push(`${gcN} Game Changer${gcN>1?'s':''}: ${gcAll.map(c=>c.name).join(', ')}`); }
+  else why.push('No Game Changers found');
+  if(gcN>3){ b=Math.max(b,4); why.push('More than 3 Game Changers pushes you past Bracket 3'); }
+  if(fastN>0){ b=Math.max(b,4); why.push(`Permanent fast mana Game Changer${fastN>1?'s':''} (not allowed in Bracket 3)`); }
+  if(gcN>6 || fastN>3){ b=5; why.push('Exceeds the Bracket 4 Game Changer limits (6 total, 3 fast mana)'); }
+  if(mld.length){ b=5; why.push('Mass land denial ('+mld.map(c=>c.name).join(', ')+') is only allowed in Bracket 5'); }
+  if(extra.length>=2){ b=Math.max(b,4); why.push(`${extra.length} extra-turn cards (more than one is Bracket 4+)`); }
+  else if(extra.length===1) why.push('1 extra-turn card (fine in lower brackets)');
+  if(d.combos){ b=Math.max(b,4); why.push('You marked that the deck has two-card infinite combos (Bracket 4+)'); }
+  if(d.cedh){ b=5; why.push('You marked it as a no-limits / cEDH deck'); }
+
+  // ----- Effectiveness -----
+  const T = TARGETS;
+  const landScore = 1 - clamp(Math.abs(have.lands-36)/10,0,1);
+  const structure = 0.2*landScore + 0.25*Math.min(1,have.ramp/T.ramp) + 0.25*Math.min(1,have.draw/T.draw) + 0.2*Math.min(1,have.removal/T.removal) + 0.1*Math.min(1,have.wipes/T.wipes);
+  const cmcs = nonland.flatMap(c=>Array(q(c)).fill(c.cmc||0));
+  const avg = cmcs.length ? cmcs.reduce((a,x)=>a+x,0)/cmcs.length : 0;
+  const curve = 1 - clamp(Math.abs(avg-3)-0.5,0,2.5)/2.5;
+  const ranks = nonland.map(c=>c.rank).filter(Boolean);
+  const med = median(ranks);
+  const power = (ranks.length>=5) ? (med<=300?1:clamp(1-Math.log10(med/300)/Math.log10(15000/300),0,1)) : 0.5;
+  const eff = r1(10*(0.5*structure + 0.15*curve + 0.35*power));
+  const tips = [];
+  if(have.lands<34) tips.push(`Only ${have.lands} lands. Most decks want about 35 to 38.`);
+  if(have.lands>39) tips.push(`${have.lands} lands is a lot. Consider trimming a few.`);
+  for(const k of ['ramp','draw','removal','wipes']) if(have[k]<T[k]) tips.push(`${LABELS[k]}: ${have[k]}/${T[k]}. Add ${T[k]-have[k]} more.`);
+  if(avg>3.6) tips.push(`Average mana value is ${avg.toFixed(1)}, which is on the high side.`);
+  if(avg && avg<2.2) tips.push(`Average mana value is ${avg.toFixed(1)}, very low. The deck may run out of power late.`);
+
+  // ----- Synergy -----
+  const cmdTxt = ((d.commander&&d.commander.txt)||'').toLowerCase();
+  const support = new Set(['ramp','draw','removal','wipes']);
+  const core = nonland.filter(c=>!support.has(kind.get(c)));
+  const coreN = core.reduce((a,c)=>a+q(c),0);
+  const tests = [];   // {k, fn}
+  THEMES.filter(t=>t.re.test(cmdTxt)).forEach(t=>tests.push({k:t.k, fn:c=>t.re.test((c.txt||'').toLowerCase())}));
+  const subs = d.commander&&d.commander.type&&d.commander.type.includes('—') ? d.commander.type.split('—').pop().trim().split(/\s+/) : [];
+  subs.filter(s=>s.length>2 && cmdTxt.includes(s.toLowerCase())).forEach(s=>tests.push({k:s+' tribal', fn:c=>(c.type||'').includes(s) || (c.txt||'').toLowerCase().includes(s.toLowerCase())}));
+  (d.theme||'').split(',').map(s=>s.trim().toLowerCase()).filter(s=>s.length>2).forEach(s=>tests.push({k:'Your theme: '+s, fn:c=>(c.txt||'').toLowerCase().includes(s)||(c.type||'').toLowerCase().includes(s)}));
+  const have2 = new Set(tests.map(t=>t.k));
+  THEMES.map(t=>({t,n:core.filter(c=>t.re.test((c.txt||'').toLowerCase())).length})).filter(x=>x.n>=6 && !have2.has(x.t.k)).sort((a,b)=>b.n-a.n).slice(0,2)
+    .forEach(x=>tests.push({k:x.t.k, fn:c=>x.t.re.test((c.txt||'').toLowerCase())}));
+  let syn=null, off=[], themeInfo=[];
+  if(coreN>=8 && tests.length){
+    const on = core.filter(c=>tests.some(t=>t.fn(c)));
+    const onN = on.reduce((a,c)=>a+q(c),0);
+    syn = r1(10*Math.min(1,(onN/coreN)/0.6));
+    off = core.filter(c=>!tests.some(t=>t.fn(c))).map(c=>c.name).slice(0,8);
+    themeInfo = tests.map(t=>({k:t.k, n:core.filter(t.fn).reduce((a,c)=>a+q(c),0)}));
+  }
+  return {n, b, why, gcN, tutors:tutors.length, extra:extra.length, eff, power, med, avg, have, tips, syn, off, themeInfo, coreN, structure};
+}
+async function runRating(){
+  const d = deck(); rate.key = rateKey(d); rate.loading = true; rate.error=''; render();
+  try{ await loadGC(); await enrich(d); rate.res = compute(d); }
+  catch(e){ rate.res=null; rate.error='Error: '+e.message; }
+  rate.loading = false; render();
+}
+function rateKey(d){ return [d.id,total(d),d.cards.map(c=>c.name+c.qty).join(','),d.commander&&d.commander.name,d.combos,d.cedh,d.theme].join('|'); }
+const lab = v => v>=8?'Excellent':v>=6?'Strong':v>=4?'Decent':'Needs work';
+const barH = v => `<div class="bar ${v>=8?'done':''}" style="margin:6px 0"><i style="width:${v*10}%"></i></div>`;
+
+function vRating(){
+  const d = deck();
+  if(!d.cards.length) return `<p class="mute">Add some cards to your deck first, then come back for a rating.</p>`;
+  const key = rateKey(d);
+  if(rate.key!==key && !rate.loading) setTimeout(runRating,0);
+  let html = `<div class="box"><b>Tell me what the deck can do</b>
+    <label class="li"><input type="checkbox" data-opt="combos" ${d.combos?'checked':''}><span class="g">Has two-card infinite combos</span></label>
+    <label class="li"><input type="checkbox" data-opt="cedh" ${d.cedh?'checked':''}><span class="g">Built to win as fast as possible (cEDH / no limits)</span></label>
+    <div class="mute" style="font-size:13px;margin-top:6px">I can't detect combos or your intent automatically, so these two tick-boxes feed into the bracket.</div></div>`;
+  if(rate.loading) html += `<p class="mute">Analyzing your deck…</p>`;
+  if(rate.error) html += `<p class="err">${esc(rate.error)}</p><button id="rerate">Try again</button>`;
+  const r = rate.res;
+  if(!r || rate.key!==key) return html;
+  const [bn, bd] = BR[r.b];
+  html += `<div class="score brk"><div class="mute">Estimated bracket</div><div class="big">Bracket ${r.b}: ${esc(bn)}</div>
+    <div style="margin:6px 0">${esc(bd)}</div>
+    <ul class="tight">${r.why.map(w=>`<li>${esc(w)}</li>`).join('')}</ul>
+    ${r.b<=3 && r.power>=0.75 ? '<div class="mute">Your card quality is high for this bracket, so it may play at the top end of it.</div>':''}
+    ${r.b===2 ? '<div class="mute">If this deck is purely theme-first with no optimization, Bracket 1 may fit better.</div>':''}
+    </div>`;
+  html += `<div class="scores" style="margin-top:10px">
+    <div class="score"><div class="mute">Overall effectiveness</div><div class="big">${r.eff}<small>/10</small></div>${barH(r.eff)}<div>${lab(r.eff)}</div></div>
+    <div class="score"><div class="mute">Synergy</div>${r.syn===null?`<div class="big">–</div><div class="mute" style="font-size:13px">Need 8+ non-support cards and a clear theme</div>`:`<div class="big">${r.syn}<small>/10</small></div>${barH(r.syn)}<div>${lab(r.syn)}</div>`}</div></div>`;
+  if(r.n<99) html += `<p class="mute" style="font-size:13px">Based on ${r.n}/99 cards. Scores will move as you finish the deck.</p>`;
+  html += `<h2>Effectiveness: what's holding it back</h2><div class="box">`+
+    (r.tips.length?`<ul class="tight">${r.tips.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>`:'<div>Nothing major. The balance looks solid.</div>')+
+    `<div class="mute" style="font-size:13px;margin-top:6px">Based on card balance (lands, ramp, draw, removal, wipes), mana curve and how popular your cards are on EDHREC.</div></div>`;
+  if(r.syn!==null){
+    html += `<h2>Synergy: themes found</h2><div class="box"><ul class="tight">${r.themeInfo.map(t=>`<li>${esc(t.k)}: ${t.n} cards</li>`).join('')}</ul>`+
+      (r.off.length?`<div style="margin-top:8px"><b>Cards that don't fit these themes</b><div class="mute">${r.off.map(esc).join(', ')}</div></div>`:'')+
+      `<div class="mute" style="font-size:13px;margin-top:6px">Themes come from your commander's text, your own theme keywords and your most common card types. Ramp, draw and removal are treated as neutral.</div></div>`;
+  }
+  html += `<p class="mute" style="font-size:13px">These ratings are estimates from card text and Scryfall data, not official. Brackets describe how a deck plays, so talk to your table. Rules used: Commander Brackets update, 14 Dec 2026.</p>`;
+  return html;
+}
+
 // ---------- Actions ----------
 async function searchCommander(){
   const q = nameQuery($('#cmdQ').value); if(!q) return;
@@ -350,12 +541,14 @@ document.addEventListener('click', async e=>{
   if(t.id==='allOwned'){ deck().cards.forEach(c=>c.owned=true); save(); render(); return; }
   if(t.id==='delDeck'){ if(confirm('Delete this deck?')){ S.decks=S.decks.filter(d=>d.id!==S.cur); if(!S.decks.length) S.decks.push(newDeck('My first deck')); S.cur=S.decks[0].id; save(); render(); } return; }
   if(t.id==='doImport') return importList();
+  if(t.id==='rerate'){ rate.key=''; render(); return; }
   if(t.id==='newDeck'){ const d=newDeck('New deck '+(S.decks.length+1)); S.decks.push(d); S.cur=d.id; view='commander'; cmdResults=[]; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; save(); render(); }
 });
 document.addEventListener('change', e=>{
   const t=e.target;
   if(t.id==='deckSel'){ S.cur=+t.value||t.value; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; msg=''; save(); render(); }
   if(t.dataset.own){ const c=deck().cards.find(c=>c.name===t.dataset.own); if(c){ c.owned=t.checked; save(); render(); } }
+  if(t.dataset.opt){ deck()[t.dataset.opt]=t.checked; save(); render(); }
   if(t.id==='deckName'){ deck().name=t.value||'Untitled'; save(); renderNav(); }
   if(t.id==='theme'){ deck().theme=t.value; disc.key=''; disc.error=''; save(); }
 });
