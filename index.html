@@ -226,7 +226,7 @@ const FIT = [
   ['equipment and auras', /equip|\baura/, 't:equipment or t:aura or o:equipped'],
   ['attacking', /attacks|attacking|combat damage/, 'o:attacks or o:attacking or o:"combat damage"'],
 ];
-let creatureTypes = null, fitOn = true;
+let creatureTypes = null;
 async function loadFit(){
   if(!creatureTypes) creatureTypes = (await sf('/catalog/creature-types')).data || [];
   await enrich(deck());                        // older saved commanders have no rules text yet
@@ -241,11 +241,14 @@ function commanderFit(){
     const plural = t==='Elf' ? 'Elves' : t==='Dwarf' ? 'Dwarves' : t==='Wolf' ? 'Wolves' : t+'s';
     if(new RegExp('\\b('+t+'|'+plural+')\\b').test(text)){ labels.push(plural); parts.push(`t:"${t}" or o:"${t}"`); }
   });
-  return {labels, q: parts.length ? '('+parts.join(' or ')+')' : ''};
+  (deck().theme||'').split(',').map(x=>x.trim().replace(/"/g,'')).filter(Boolean).forEach(k=>{ labels.push(k); parts.push(`o:"${k}" or t:"${k}"`); });  // your own ideas
+  const off = deck().off || [];
+  const used = parts.filter((p,i)=>!off.includes(labels[i]));
+  return {labels, off, q: used.length ? '('+used.join(' or ')+')' : ''};
 }
 
 // ----- Discover tab -----
-function discKey(){ const d=deck(); return [d.commander&&d.commander.name, disc.cat, d.theme, fitOn].join('|'); }
+function discKey(){ const d=deck(); return [d.commander&&d.commander.name, disc.cat, d.theme, (d.off||[]).join()].join('|'); }
 function buildQuery(cat){
   const d=deck(), c=d.commander;
   let q = 'f:commander ';
@@ -254,7 +257,7 @@ function buildQuery(cat){
     const kws = (d.theme||'').split(d.theme.includes(',')?',':/\s+/).map(s=>s.trim()).filter(Boolean);
     if(!kws.length) return null;
     q += '(' + kws.map(k=>`o:"${k}" or t:"${k}"`).join(' or ') + ')';
-  } else q += CATS[cat].q + (fitOn && c ? ' '+commanderFit().q : '');
+  } else q += CATS[cat].q + (c ? ' '+commanderFit().q : '');
   return q.trim();
 }
 async function runDisc(cat, more){
@@ -268,7 +271,7 @@ async function runDisc(cat, more){
     const r = more ? await sf(disc.next) : await sf(`/cards/search?q=${encodeURIComponent(q)}&order=edhrec&unique=cards`);
     disc.cards = disc.cards.concat(r.data||[]); disc.next = r.has_more ? r.next_page : null;
     disc.key = discKey();
-    if(!disc.cards.length) disc.error = fitOn ? 'No matches. Untick the box above to see all cards.' : 'No cards found for this filter.';
+    if(!disc.cards.length) disc.error = 'No cards found. Try ticking more themes, or untick them all to see everything.';
   }catch(e){ disc.error = 'Error: '+e.message+' (check your internet connection)'; }
   disc.loading = false; render();
 }
@@ -280,8 +283,8 @@ function vDiscover(){
   html += `<div class="row">` + Object.entries(CATS).map(([k,v])=>`<button data-cat="${k}" class="${disc.cat===k?'on':''}">${v.l}</button>`).join('') + `</div>`;
   if(disc.cat!=='theme' && creatureTypes){
     const f = commanderFit();
-    html += f.q ? `<label class="row"><input type="checkbox" id="fit" ${fitOn?'checked':''}> Only cards that match my commander (${esc(f.labels.join(', '))})</label>`
-                : `<p class="mute">I couldn't pick out a theme from this commander's text, so these are general picks. Try the My theme tab.</p>`;
+    html += `<div class="row">Show cards that match any of: ${f.labels.map(l=>`<label><input type="checkbox" data-fit="${esc(l)}" ${f.off.includes(l)?'':'checked'}> ${esc(l)}</label>`).join('')}</div>
+      <div class="mute" style="font-size:13px;margin-bottom:10px">${f.q?'Untick what you don\'t want.':'Nothing is ticked, so you\'re seeing all cards.'} Add your own ideas in the theme box on the Commander tab.</div>`;
   }
   if(disc.loading && !disc.cards.length) html += `<p class="mute">Loading…</p>`;
   if(disc.error) html += `<p class="${disc.error.startsWith('Error')?'err':'mute'}">${esc(disc.error)}</p>`;
@@ -591,7 +594,7 @@ document.addEventListener('click', async e=>{
 });
 document.addEventListener('change', e=>{
   const t=e.target;
-  if(t.id==='fit'){ fitOn=t.checked; disc.error=''; runDisc(disc.cat); }
+  if(t.dataset.fit){ const d=deck(); d.off=(d.off||[]).filter(x=>x!==t.dataset.fit); if(!t.checked) d.off.push(t.dataset.fit); save(); disc.error=''; runDisc(disc.cat); }
   if(t.id==='deckSel'){ S.cur=+t.value||t.value; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; msg=''; save(); render(); }
   if(t.dataset.own){ const c=deck().cards.find(c=>c.name===t.dataset.own); if(c){ c.owned=t.checked; save(); render(); } }
   if(t.dataset.opt){ deck()[t.dataset.opt]=t.checked; save(); render(); }
