@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Commander Deck Builder</title>
+<style>
+  :root{--bg:#14121a;--panel:#1e1b27;--line:#332e42;--text:#ece8f5;--mute:#9b94b0;--accent:#8b6cf0;--ok:#4cc38a;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif}
+  header{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  header h1{font-size:17px;margin:0 auto 0 0}
+  main{max-width:980px;margin:0 auto;padding:12px 16px 80px}
+  nav{display:flex;gap:6px;overflow-x:auto;padding:10px 16px;border-bottom:1px solid var(--line)}
+  button,select,input,textarea{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+  button{cursor:pointer;white-space:nowrap}
+  button:hover{border-color:var(--accent)}
+  button.on{background:var(--accent);border-color:var(--accent)}
+  button.small{padding:4px 8px;font-size:13px}
+  input[type=text],textarea{width:100%}
+  textarea{min-height:120px}
+  .row{display:flex;gap:8px;margin:10px 0;flex-wrap:wrap}
+  .row>input[type=text]{flex:1;min-width:180px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px}
+  .card img{width:100%;border-radius:8px;display:block}
+  .card .n{font-size:13px;font-weight:600}
+  .card .m{font-size:12px;color:var(--mute)}
+  .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin:10px 0}
+  .mute{color:var(--mute)}
+  .bar{height:8px;background:var(--line);border-radius:6px;overflow:hidden}
+  .bar>i{display:block;height:100%;background:var(--accent)}
+  .bar.done>i{background:var(--ok)}
+  .li{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+  .li:last-child{border:0}
+  .li .g{flex:1}
+  .li.owned .g{text-decoration:line-through;color:var(--mute)}
+  a{color:#b6a2ff}
+  h2{font-size:16px;margin:16px 0 6px}
+  .cmd{display:flex;gap:12px;flex-wrap:wrap}
+  .cmd img{width:200px;border-radius:10px}
+  .err{color:#ff8a8a}
+  .scores{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .score{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+  .score .big{font-size:34px;font-weight:700;line-height:1.1}
+  .score .big small{font-size:15px;color:var(--mute);font-weight:400}
+  .brk{border-color:var(--accent)}
+  .brk .big{font-size:24px;font-weight:700}
+  ul.tight{margin:6px 0;padding-left:20px}
+  ul.tight li{margin:3px 0}
+  .sugg{background:var(--panel);border-radius:8px;margin-top:4px}
+  .sugg:not(:empty){border:1px solid var(--line)}
+  .sugg .sg{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;white-space:normal;background:transparent}
+  .sugg .sg:last-child{border-bottom:0}
+  .sugg .sg:hover{background:#2a2538}
+  #zoom{position:fixed;z-index:50;display:none;width:min(340px,90vw,62vh);aspect-ratio:488/680;border-radius:4.75%/3.4%;box-shadow:0 12px 40px rgba(0,0,0,.7);pointer-events:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>⚔️ Commander Deck Builder</h1>
+  <select id="deckSel"></select>
+  <button id="newDeck" class="small">+ New deck</button>
+</header>
+<nav id="nav"></nav>
+<main id="view"></main>
+<img id="zoom" alt="">
+
+<script>
+const API = 'https://api.scryfall.com';
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+// ---------- Settings ----------
+const CATS = {
+  top:     {l:'Top picks',   q:''},
+  creatures:{l:'Creatures', q:'t:creature'},
+  ramp:    {l:'Ramp',        q:'otag:ramp'},
+  draw:    {l:'Card draw',   q:'otag:card-advantage'},
+  removal: {l:'Removal',     q:'otag:removal'},
+  wipes:   {l:'Board wipes', q:'(otag:sweeper or o:"destroy all creatures" or o:"exile all creatures")'},
+  lands:   {l:'Lands',       q:'t:land -t:basic'},
+  theme:   {l:'My theme',    q:''}
+};
+const TARGETS = {lands:36, ramp:10, draw:10, removal:8, wipes:3};
+const LABELS  = {lands:'Lands', ramp:'Ramp', draw:'Card draw', removal:'Removal', wipes:'Board wipes', other:'Other'};
+const TABS = [['commander','Commander'],['discover','Discover'],['deck','Deck'],['rating','Rating'],['checklist','Checklist'],['community','Other builds']];
+
+// ---------- Saved data (stays in your browser) ----------
+function newDeck(name){ return {id:Date.now()+Math.random(), name, commander:null, theme:'', cards:[]}; }
+let S = (()=>{ try{ const s=JSON.parse(localStorage.getItem('mtgdb')); if(s&&s.decks&&s.decks.length) return s; }catch(e){}
+  const d=newDeck('My first deck'); return {decks:[d], cur:d.id}; })();
+const save = () => localStorage.setItem('mtgdb', JSON.stringify(S));
+const deck = () => S.decks.find(d=>d.id===S.cur) || S.decks[0];
+
+let view = 'commander';
+let cmdResults = [];
+let disc = {cat:'top', cards:[], next:null, loading:false, error:'', key:''};
+let msg = '';
+
+// ---------- Scryfall helpers ----------
+async function sf(path, opts){
+  let r;
+  try{ r = await fetch(path.startsWith('http') ? path : API+path, opts); }
+  catch(e){ throw new Error("Can't reach Scryfall. If you opened this file inside an app preview (like the Claude app), it blocks internet access. Open it in Safari or Chrome, or host it online."); }
+  if(r.status===404) return {data:[]};
+  if(!r.ok){ const j = await r.json().catch(()=>({})); throw new Error(j.details || 'Scryfall error '+r.status); }
+  return r.json();
+}
+// Turn whatever the user typed into a safe Scryfall name filter (punctuation like ' , " breaks queries)
+function nameQuery(text){
+  const words = text.replace(/[^A-Za-z0-9\- ]+/g,' ').split(/\s+/).filter(Boolean);
+  return words.length ? 'is:commander ' + words.map(w=>'name:'+w).join(' ') : null;
+}
+let cmdText = '', suggCards = [], suggTimer = null;
+function suggHTML(){
+  return suggCards.map(c=>`<button class="sg" data-sugg="${esc(c.id)}"><b>${esc(c.name)}</b><span class="mute"> · ${esc(c.type_line||'')}</span></button>`).join('');
+}
+function pickCommander(c){
+  if(!c) return;
+  const d = deck();
+  d.commander = {name:c.name,type:c.type_line,img:(c.image_uris||(c.card_faces&&c.card_faces[0].image_uris)||{}).normal||imgOf(c),ci:c.color_identity||[],txt:oracleOf(c),cmc:c.cmc||0};
+  if(d.name==='My first deck'||/^New deck/.test(d.name)) d.name=c.name.split(' // ')[0]+' deck';
+  cmdResults=[]; suggCards=[]; cmdText=''; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; msg=''; save(); render();
+}
+function onType(text){
+  cmdText = text; clearTimeout(suggTimer);
+  const q = nameQuery(text);
+  if(!q || text.trim().length<2){ suggCards=[]; const s=$('#sugg'); if(s) s.innerHTML=''; return; }
+  suggTimer = setTimeout(async ()=>{
+    try{
+      const r = await sf(`/cards/search?q=${encodeURIComponent(q)}&order=edhrec&unique=cards`);
+      if(cmdText!==text) return;               // user kept typing, ignore stale result
+      suggCards = (r.data||[]).slice(0,8);
+      const s=$('#sugg'); if(s) s.innerHTML = suggCards.length ? suggHTML() : '<div class="mute" style="padding:8px">No commanders match.</div>';
+    }catch(e){ const s=$('#sugg'); if(s) s.innerHTML='<div class="err" style="padding:8px">'+esc(e.message)+'</div>'; }
+  }, 250);
+}
+const imgOf = c => (c.image_uris || (c.card_faces&&c.card_faces[0].image_uris) || {}).small || '';
+const oracleOf = c => c.oracle_text || (c.card_faces||[]).map(f=>f.oracle_text||'').join(' // ');
+const slim = (c, cat) => ({
+  name:c.name, type:c.type_line||'', img:imgOf(c), rank:c.edhrec_rank||null, txt:oracleOf(c), cmc:c.cmc||0, pow:parseInt(c.power)||0,
+  price:c.prices&&c.prices.usd?parseFloat(c.prices.usd):null, cat:inferCat(c.type_line||'',cat),
+  owned:false, qty:1
+});
+function inferCat(type, cat){
+  if(/Land/.test(type)) return 'lands';
+  return ['ramp','draw','removal','wipes'].includes(cat) ? cat : 'other';
+}
+const isBasic = n => /^(Snow-Covered )?(Plains|Island|Swamp|Mountain|Forest|Wastes)$/.test(n);
+const total = d => d.cards.reduce((a,c)=>a+c.qty,0);
+
+function addCard(c, cat){
+  const d = deck();
+  const ex = d.cards.find(x=>x.name===c.name);
+  if(ex){ if(isBasic(c.name)) ex.qty++; else return false; }
+  else d.cards.push(slim(c, cat));
+  save(); return true;
+}
+
+// ---------- Rendering ----------
+function renderNav(){
+  $('#nav').innerHTML = TABS.map(([k,l])=>`<button data-tab="${k}" class="${view===k?'on':''}">${l}</button>`).join('');
+  $('#deckSel').innerHTML = S.decks.map(d=>`<option value="${d.id}" ${d.id===S.cur?'selected':''}>${esc(d.name)}</option>`).join('');
+}
+function render(){
+  hideZoom();
+  renderNav();
+  const v = {commander:vCommander, discover:vDiscover, deck:vDeck, rating:vRating, checklist:vChecklist, community:vCommunity}[view];
+  $('#view').innerHTML = v();
+}
+
+function cardTile(c, cat){
+  const d = deck(), inDeck = d.cards.some(x=>x.name===c.name);
+  const rank = c.edhrec_rank ? `EDHREC rank #${c.edhrec_rank.toLocaleString()}` : '';
+  return `<div class="card">
+    <a href="${esc(c.scryfall_uri)}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(imgOf(c))}" alt="${esc(c.name)}"></a>
+    <div class="n">${esc(c.name)}</div>
+    <div class="m">${esc(rank)}${c.prices&&c.prices.usd?' · $'+esc(c.prices.usd):''}</div>
+    <button class="small ${inDeck&&!isBasic(c.name)?'':'on'}" data-add="${esc(c.id)}" data-cat="${cat}" ${inDeck&&!isBasic(c.name)?'disabled':''}>${inDeck&&!isBasic(c.name)?'In deck ✓':'+ Add to deck'}</button>
+  </div>`;
+}
+
+// ----- Commander tab -----
+function vCommander(){
+  const d = deck(), c = d.commander;
+  let html = `<div class="row" style="margin-bottom:0"><input type="text" id="cmdQ" autocomplete="off" value="${esc(cmdText)}" placeholder="Start typing a commander (e.g. Atraxa, Korvold, Muldrotha)"><button id="cmdGo" class="on">Search</button></div>
+    <div id="sugg" class="sugg">${suggHTML()}</div>`;
+  if(msg) html += `<p class="${msg.startsWith('Error')?'err':'mute'}">${esc(msg)}</p>`;
+  if(c){
+    html += `<div class="box cmd"><img src="${esc(c.img)}" alt=""><div>
+      <h2 style="margin-top:0">${esc(c.name)}</h2>
+      <div class="mute">${esc(c.type)}</div>
+      <div>Color identity: <b>${c.ci.length?c.ci.join(' '):'Colorless'}</b></div>
+      <div class="row"><button data-tab="discover" class="on">Find cards →</button><button data-tab="community">See other builds →</button></div>
+    </div></div>`;
+  }
+  if(cmdResults.length){
+    html += `<h2>Results</h2><div class="grid">` + cmdResults.map(r=>`<div class="card">
+      <img loading="lazy" src="${esc(imgOf(r))}" alt="${esc(r.name)}">
+      <div class="n">${esc(r.name)}</div>
+      <div class="m">${r.edhrec_rank?'EDHREC rank #'+r.edhrec_rank.toLocaleString():''}</div>
+      <button class="small on" data-pick="${esc(r.id)}">Use as commander</button></div>`).join('') + `</div>`;
+  }
+  html += `<div class="box">
+    <b>Deck idea / theme</b> <span class="mute">(optional, used on the Discover tab)</span>
+    <input type="text" id="theme" value="${esc(d.theme)}" placeholder="e.g. stompy, flicker, tokens, graveyard">
+    <div class="mute" style="margin-top:6px;font-size:13px">Separate ideas with commas. I know common playstyles: ${PLAYSTYLES.map(p=>p.name).join(', ')}. Anything else is searched for in card text and type.</div>
+  </div>`;
+  return html;
+}
+
+// ---------- Match cards to the commander ----------
+// [label, test on the commander's text, Scryfall search for cards that go with it]
+const FIT = [
+  ['+1/+1 counters', /\+1\/\+1 counter|proliferate/, 'o:"+1/+1 counter" or o:proliferate'],
+  ['tokens', /create[^.]*token|tokens you control/, '(o:create o:token) or o:"tokens you control"'],
+  ['sacrifice and death', /sacrifice (a|an|another)|\bdies\b/, 'o:sacrifice or o:dies'],
+  ['graveyard', /graveyard|\bmills?\b|surveil/, 'o:graveyard or o:mill or o:surveil'],
+  ['lifegain', /gains? [^.]*life|lifelink/, 'o:"gain life" or o:"you gain" or o:lifelink'],
+  ['artifacts', /artifact|treasure/, 't:artifact or o:artifact or o:treasure'],
+  ['enchantments', /enchantment|constellation/, 't:enchantment or o:enchantment'],
+  ['instants and sorceries', /instant|sorcery|noncreature spell/, 't:instant or t:sorcery or o:"instant or sorcery" or o:"noncreature spell"'],
+  ['enter and blink effects', /creatures?( you control)? enters|then return (it|them|that card)/, 'o:/whenever [^.]*enters/ or o:"then return"'],
+  ['lands', /landfall|land(s)? (you control )?enters|additional land/, 'o:landfall or o:"additional land" or o:"land enters" or o:"lands you control"'],
+  ['equipment and auras', /equip|\baura/, 't:equipment or t:aura or o:equipped'],
+  ['attacking', /attacks|attacking|combat damage/, 'o:attacks or o:attacking or o:"combat damage"'],
+];
+let creatureTypes = null;
+// ---------- Playstyles ----------
+// name shown to you, words that mean it, a Scryfall search for it, and a rough check used by the Synergy section
+const PLAYSTYLES = [
+  {name:'stompy', n:/^(stompy|big creatures?|fatties|beatdown|green stompy)$/,
+   q:'(t:creature (pow>=5 or (pow>=4 mv<=4) or o:trample)) or o:"deals damage equal to its power" or (o:"creatures you control get" o:trample) or o:fights',
+   fn:c=>{ const t=(c.txt||'').toLowerCase(); return /creature/i.test(c.type||'') ? ((c.pow||0)>=4 || (c.cmc||0)>=5 || /trample/.test(t)) : /fights|damage equal to its power|creatures you control get/.test(t); }},
+  {name:'voltron', n:/^(voltron|equipment|auras?|aura\/equipment)$/,
+   q:'t:equipment or t:aura or o:equipped or o:"enchanted creature" or o:"double strike" or o:hexproof or o:"protection from"',
+   re:/equip|aura|enchanted creature|double strike|hexproof|protection from|indestructible/},
+  {name:'go wide', n:/^(go[- ]?wide|tokens?|wide|swarm|anthem)$/,
+   q:'(o:create o:token) or o:"creatures you control get" or o:"tokens you control" or o:"each creature you control"',
+   re:/create[^.]*token|creatures you control get|tokens you control|each creature you control/},
+  {name:'aristocrats', n:/^(aristocrats|sacrifice|sac|death triggers?)$/,
+   q:'o:sacrifice or o:"whenever a creature you control dies" or o:"whenever another creature dies"',
+   re:/sacrifice|\bdies\b/},
+  {name:'spellslinger', n:/^(spellslinger|spells?|spells matter|instants? and sorceries|storm)$/,
+   q:'t:instant or t:sorcery or o:"instant or sorcery" or o:"noncreature spell" or o:"whenever you cast" or o:copy o:spell',
+   re:/instant|sorcery|noncreature spell|whenever you cast|copy target/},
+  {name:'reanimator', n:/^(reanimator|reanimate|reanimation|recursion)$/,
+   q:'o:"from your graveyard to the battlefield" or o:"from a graveyard to the battlefield" or (o:return o:"creature card" o:graveyard) or o:reanimate',
+   re:/graveyard to the battlefield|return[^.]*creature card[^.]*graveyard/},
+  {name:'mill', n:/^(mill|self[- ]?mill|graveyard matters)$/,
+   q:'o:mill or o:surveil or (o:"put the top" o:graveyard) or o:"cards in your graveyard"',
+   re:/\bmill|surveil|top [a-z]+ cards of your library into your graveyard|cards? in your graveyard/},
+  {name:'landfall', n:/^(landfall|lands?|lands matter|land ramp|ramp)$/,
+   q:'o:landfall or o:"additional land" or o:"land enters" or o:"lands you control" or (o:"search your library" o:"land card") or o:"put a land card"',
+   re:/landfall|additional land|land enters|lands you control|land card/},
+  {name:'group hug', n:/^(group hug|hug|politics|political)$/,
+   q:'o:"each player draws" or o:"each player may" or o:"target player draws" or o:"each player puts" or o:"target opponent gains" or o:monarch or o:"each player gains"',
+   re:/each player (draws|may|puts|gains)|target player draws|monarch/},
+  {name:'group slug', n:/^(group slug|slug|pingers?|drain|burn|damage)$/,
+   q:'o:"each opponent loses" or o:"damage to each opponent" or o:"damage to each player" or o:"whenever an opponent" o:"loses"',
+   re:/each opponent loses|damage to each (opponent|player)|each player loses/},
+  {name:'superfriends', n:/^(superfriends|planeswalkers?|walkers)$/,
+   q:'t:planeswalker or o:planeswalker or o:loyalty or o:proliferate',
+   re:/planeswalker|loyalty|proliferate/},
+  {name:'wheels', n:/^(wheels?|wheel effects?|discard)$/,
+   q:'o:"discards their hand" or o:"each player discards" or o:"discard your hand" or o:"whenever an opponent discards" or o:"whenever you discard"',
+   re:/discards? (their|your) hand|each player discards|whenever (you|an opponent) discards?/},
+  {name:'stax', n:/^(stax|prison|tax|lock|hate)$/,
+   q:'o:"can\'t cast" or o:"don\'t untap" or o:"can\'t activate" or o:"spells cost {1} more" or o:"abilities cost {1} more" or o:"enter the battlefield tapped"',
+   re:/can't cast|don't untap|can't activate|spells cost \{|abilities cost \{|enter the battlefield tapped/},
+  {name:'control', n:/^(control|draw[- ]?go|counterspells?|permission)$/,
+   q:'o:"counter target" or o:"destroy all" or o:"exile all" or o:"return all" o:"to their owners"',
+   re:/counter target|destroy all|exile all/},
+  {name:'aggro', n:/^(aggro|aggressive|haste|attackers?|extra combats?|combat)$/,
+   q:'o:haste or o:"additional combat" or o:"attacks" or o:"combat damage" or o:menace or o:"double strike"',
+   re:/haste|additional combat|whenever [^.]*attacks|combat damage|menace|double strike/},
+  {name:'artifacts', n:/^(artifacts?|treasures?|treasure|artifact matters)$/,
+   q:'t:artifact or o:artifact or o:treasure or o:"clue token" or o:"food token"',
+   re:/artifact|treasure|clue|food/},
+  {name:'enchantress', n:/^(enchantress|enchantments?|constellation)$/,
+   q:'o:constellation or o:"enchantment you control" or o:"whenever an enchantment" or t:enchantment',
+   re:/constellation|enchantment/},
+  {name:'lifegain', n:/^(lifegain|life gain|life|lifelink)$/,
+   q:'o:"gain life" or o:"you gain" or o:lifelink or o:"whenever you gain life"',
+   re:/gain[^.]*life|lifelink/},
+  {name:'theft', n:/^(theft|steal|threaten|control magic|gain control)$/,
+   q:'o:"gain control of" or o:"exile the top card of" o:"you may play" or o:"cast it" o:"from exile"',
+   re:/gain control of|you may (play|cast)[^.]*(exile|opponent)/},
+  {name:'clones', n:/^(clones?|copy|copies|copying)$/,
+   q:'o:"copy of" or o:"becomes a copy" or o:"create a token that\'s a copy" or o:"copy of target"',
+   re:/copy of|becomes a copy|token that's a copy/},
+  {name:'poison', n:/^(poison|infect|toxic|toxic\/infect)$/,
+   q:'o:infect or o:poison or o:toxic or o:proliferate or o:"poison counter"',
+   re:/infect|poison|toxic|proliferate/},
+  {name:'big mana', n:/^(big mana|mana rocks?|rocks?|mana doublers?|doublers?)$/,
+   q:'(t:artifact o:"add {") or o:"adds an additional" or o:"add twice" or (o:"add" o:"for each") or (t:creature o:"{T}: Add")',
+   re:/add \{|adds? an additional|twice that much/},
+  {name:'blink', n:/^(flicker|blink|blinking|flickering|etb|etb value)$/, q:null,
+   re:/exile[^.]*return|blink|flicker|enters/},
+  {name:'counters', n:/^(counters|\+1\/\+1 counters?|\+1\/\+1)$/,
+   q:'o:"+1/+1 counter" or o:proliferate or o:"put a counter"',
+   re:/\+1\/\+1 counter|proliferate/},
+  {name:'vehicles', n:/^(vehicles?|crew)$/, q:'t:vehicle or o:crew or o:vehicle', re:/vehicle|crew/},
+  {name:'energy', n:/^(energy)$/, q:'o:energy', re:/energy/},
+];
+function playstyle(k){ k=(k||'').toLowerCase().trim(); return PLAYSTYLES.find(p=>p.n.test(k)); }
+function styleTest(st,c){ return st.fn ? st.fn(c) : st.re.test(((c.txt||'')+' '+(c.type||'')).toLowerCase()); }
+function themeWords(t){
+  t=(t||'').trim(); if(!t) return [];
+  if(t.includes(',')) return t.split(',').map(x=>x.trim().replace(/"/g,'')).filter(Boolean);
+  return playstyle(t) ? [t] : t.split(/\s+/).filter(Boolean);
+}
+
+// Player slang isn't printed on cards, so translate it for Scryfall
+function ideaQuery(k){
+  if(/^(flicker|blink)(ing)?$/i.test(k)) return 'otag:flicker or o:/exile [^.]*(, then|\\. then| then) return/ or o:/exile .*return (it|that card|them|those cards) to the battlefield/';
+  const st = playstyle(k); if(st && st.q) return '('+st.q+')';
+  return `o:"${k}" or t:"${k}"`;
+}
+async function loadFit(){
+  if(!creatureTypes) creatureTypes = (await sf('/catalog/creature-types')).data || [];
+  await enrich(deck());                        // older saved commanders have no rules text yet
+}
+function commanderFit(){
+  const c = deck().commander;
+  let text = c.txt || '';
+  [c.name, c.name.split(',')[0]].forEach(n=>{ text = text.split(n).join('this'); });
+  const low = text.toLowerCase(), labels = [], parts = [];
+  FIT.forEach(([l,re,q])=>{ if(re.test(low)){ labels.push(l); parts.push(q); } });
+  (creatureTypes||[]).forEach(t=>{             // creature types named in the text, e.g. Elves, Dragons
+    const plural = t==='Elf' ? 'Elves' : t==='Dwarf' ? 'Dwarves' : t==='Wolf' ? 'Wolves' : t+'s';
+    if(new RegExp('\\b('+t+'|'+plural+')\\b').test(text)){ labels.push(plural); parts.push(`t:"${t}" or o:"${t}"`); }
+  });
+  themeWords(deck().theme).forEach(k=>{ labels.push(k); parts.push(ideaQuery(k)); });  // your own ideas
+  const off = deck().off || [];
+  const used = parts.filter((p,i)=>!off.includes(labels[i]));
+  return {labels, off, q: used.length ? '('+used.join(' or ')+')' : ''};
+}
+
+// ----- Discover tab -----
+function discKey(){ const d=deck(); return [d.commander&&d.commander.name, disc.cat, d.theme, (d.off||[]).join()].join('|'); }
+function buildQuery(cat){
+  const d=deck(), c=d.commander;
+  let q = 'f:commander ';
+  if(c){ q += `id<=${c.ci.join('').toLowerCase()||'c'} -!"${c.name}" `; }
+  if(cat==='theme'){
+    const kws = themeWords(d.theme);
+    if(!kws.length) return null;
+    q += '(' + kws.map(ideaQuery).join(' or ') + ')';
+  } else q += CATS[cat].q + (c ? ' '+commanderFit().q : '');
+  return q.trim();
+}
+async function runDisc(cat, more){
+  disc.cat = cat; disc.error='';
+  disc.loading = true;
+  try{ await loadFit(); }catch(e){ disc.loading=false; disc.error='Error: '+e.message; render(); return; }
+  const q = buildQuery(cat);
+  if(!q){ disc.loading = false; disc.cards=[]; disc.next=null; disc.error='Add a theme on the Commander tab first.'; render(); return; }
+  disc.loading = true; if(!more){ disc.cards=[]; } render();
+  try{
+    const r = more ? await sf(disc.next) : await sf(`/cards/search?q=${encodeURIComponent(q)}&order=edhrec&unique=cards`);
+    disc.cards = disc.cards.concat(r.data||[]); disc.next = r.has_more ? r.next_page : null;
+    disc.key = discKey();
+    if(!disc.cards.length) disc.error = 'No cards found. Try ticking more themes, or untick them all to see everything.';
+  }catch(e){ disc.error = 'Error: '+e.message+' (check your internet connection)'; }
+  disc.loading = false; render();
+}
+// ----- Card search -----
+let find = {text:'', cards:[], note:'', key:'', timer:null};
+const findKey = () => deck().id+'|'+(deck().commander&&deck().commander.name);
+function findHTML(){
+  return (find.note?`<p class="mute">${esc(find.note)}</p>`:'') + `<div class="grid">${find.cards.map(c=>cardTile(c,classify({type:c.type_line,txt:oracleOf(c)}))).join('')}</div>`;
+}
+function showFind(){ const el=$('#findRes'); if(el) el.innerHTML=findHTML(); }
+function onFind(text){
+  find.text=text; clearTimeout(find.timer);
+  const words = text.replace(/[^A-Za-z0-9\- ]+/g,' ').split(/\s+/).filter(Boolean);
+  if(text.trim().length<2 || !words.length){ find.cards=[]; find.note=''; showFind(); return; }
+  find.note='Searching…'; showFind();
+  find.timer = setTimeout(async ()=>{
+    const ci = deck().commander.ci.join('').toLowerCase()||'c';
+    const q = `f:commander id<=${ci} ` + words.map(w=>'name:'+w).join(' ');
+    try{
+      const r = await sf(`/cards/search?q=${encodeURIComponent(q)}&order=edhrec&unique=cards`);
+      if(find.text!==text) return;
+      find.cards=(r.data||[]).slice(0,12);
+      find.note=find.cards.length?'':"No cards by that name in your commander's colors.";
+    }catch(e){ if(find.text!==text) return; find.cards=[]; find.note='Error: '+e.message; }
+    showFind();
+  }, 300);
+}
+
+function vDiscover(){
+  const d=deck();
+  if(!d.commander) return `<p>Pick a commander first so I can filter cards to its colors.</p><button data-tab="commander" class="on">Choose commander</button>`;
+  if(disc.key!==discKey() && !disc.loading && !disc.error){ setTimeout(()=>runDisc(disc.cat),0); }
+  if(find.key!==findKey()){ clearTimeout(find.timer); find={text:'', cards:[], note:'', key:findKey(), timer:null}; }
+  let html = `<div class="row"><input type="text" id="findQ" autocomplete="off" value="${esc(find.text)}" placeholder="Search for a card to add (e.g. Sol Ring)"></div>
+    <div id="findRes">${findHTML()}</div>`;
+  html += `<div class="mute">Cards legal in <b>${esc(d.commander.name)}</b>'s colors, sorted by overall popularity (EDHREC rank via Scryfall).</div>`;
+  html += `<div class="row">` + Object.entries(CATS).map(([k,v])=>`<button data-cat="${k}" class="${disc.cat===k?'on':''}">${v.l}</button>`).join('') + `</div>`;
+  if(disc.cat!=='theme' && creatureTypes){
+    const f = commanderFit();
+    html += `<div class="row">Show cards that match any of: ${f.labels.map(l=>`<label><input type="checkbox" data-fit="${esc(l)}" ${f.off.includes(l)?'':'checked'}> ${esc(l)}</label>`).join('')}</div>
+      <div class="mute" style="font-size:13px;margin-bottom:10px">${f.q?'Untick what you don\'t want.':'Nothing is ticked, so you\'re seeing all cards.'} Add your own ideas in the theme box on the Commander tab.</div>`;
+  }
+  if(disc.loading && !disc.cards.length) html += `<p class="mute">Loading…</p>`;
+  if(disc.error) html += `<p class="${disc.error.startsWith('Error')?'err':'mute'}">${esc(disc.error)}</p>`;
+  html += `<div class="grid">${disc.cards.map(c=>cardTile(c,disc.cat)).join('')}</div>`;
+  if(disc.next) html += `<div class="row"><button id="more">${disc.loading?'Loading…':'Show more'}</button></div>`;
+  return html;
+}
+
+// ----- Deck tab -----
+function vDeck(){
+  const d=deck(), n=total(d);
+  let html = `<div class="box"><div class="row" style="margin:0">
+    <input type="text" id="deckName" value="${esc(d.name)}">
+    <button id="copyList">Copy decklist</button><button id="delDeck">Delete deck</button></div>
+    <p style="margin:10px 0 4px">${d.commander?esc(d.commander.name)+' + ':''}<b>${n}/99</b> cards</p>
+    <div class="bar ${n===99?'done':''}"><i style="width:${Math.min(100,n/99*100)}%"></i></div>
+    ${msg?`<p class="mute">${esc(msg)}</p>`:''}</div>`;
+  if(!d.cards.length) return html + `<p class="mute">No cards yet. Add some from the Discover tab or import a list under Other builds.</p>`;
+  for(const k of ['lands','ramp','draw','removal','wipes','other']){
+    const cs = d.cards.filter(c=>c.cat===k); if(!cs.length) continue;
+    html += `<h2>${LABELS[k]} (${cs.reduce((a,c)=>a+c.qty,0)})</h2><div class="box">` + cs.map(c=>`<div class="li">
+      <span class="g">${c.qty>1?c.qty+'× ':''}${esc(c.name)}</span>
+      <span class="mute">${c.price?'$'+c.price.toFixed(2):''}</span>
+      <button class="small" data-rm="${esc(c.name)}">Remove</button></div>`).join('') + `</div>`;
+  }
+  return html;
+}
+
+// ----- Checklist tab -----
+function vChecklist(){
+  const d=deck();
+  if(!d.cards.length) return `<p class="mute">Your checklist builds itself from your deck. Add some cards first.</p>`;
+  const have = k => d.cards.filter(c=>c.cat===k).reduce((a,c)=>a+c.qty,0);
+  let html = `<h2>Deck balance</h2><div class="box">` + Object.entries(TARGETS).map(([k,t])=>{
+    const h=have(k); return `<div style="margin:8px 0"><div style="display:flex;justify-content:space-between"><span>${LABELS[k]}</span><span class="${h>=t?'':'mute'}">${h}/${t}</span></div>
+    <div class="bar ${h>=t?'done':''}"><i style="width:${Math.min(100,h/t*100)}%"></i></div></div>`; }).join('') +
+    `<div class="mute" style="font-size:13px">Common Commander guidelines. Adjust to your strategy.</div></div>`;
+  const need = d.cards.filter(c=>!c.owned);
+  const cost = need.reduce((a,c)=>a+(c.price||0)*c.qty,0);
+  html += `<h2>Cards to get (${need.length} left · ~$${cost.toFixed(2)})</h2>
+    <div class="row"><button id="copyBuy">Copy shopping list</button><button id="allOwned">Mark all owned</button></div><div class="box">`;
+  html += d.cards.slice().sort((a,b)=>a.owned-b.owned||a.name.localeCompare(b.name)).map(c=>`<label class="li ${c.owned?'owned':''}">
+    <input type="checkbox" data-own="${esc(c.name)}" ${c.owned?'checked':''}>
+    <span class="g">${c.qty>1?c.qty+'× ':''}${esc(c.name)}</span><span class="mute">${c.price?'$'+(c.price*c.qty).toFixed(2):''}</span></label>`).join('') + `</div>`;
+  return html;
+}
+
+// ----- Other builds tab -----
+function slug(n){ return n.split(' // ')[0].toLowerCase().replace(/[^a-z0-9 -]/g,'').trim().replace(/\s+/g,'-'); }
+function vCommunity(){
+  const c = deck().commander;
+  let html = '';
+  if(c){
+    const nm = encodeURIComponent(c.name);
+    html += `<div class="box"><b>Community builds for ${esc(c.name)}</b>
+      <div class="row">
+        <a href="https://edhrec.com/commanders/${slug(c.name)}" target="_blank" rel="noopener"><button>EDHREC (popular cards + average deck)</button></a>
+        <a href="https://archidekt.com/search/decks?name=${nm}" target="_blank" rel="noopener"><button>Archidekt</button></a>
+        <a href="https://moxfield.com/decks/public?q=${nm}" target="_blank" rel="noopener"><button>Moxfield</button></a>
+      </div><div class="mute" style="font-size:13px">If a site doesn't filter automatically, search for the commander's name there.</div></div>`;
+  } else html += `<p class="mute">Choose a commander to get links to community decks.</p>`;
+  html += `<div class="box"><b>Import someone else's decklist</b>
+    <div class="mute" style="font-size:13px;margin:4px 0">On Moxfield / Archidekt / EDHREC use Export → copy as text, then paste below. Lines like <code>1 Sol Ring</code>.</div>
+    <textarea id="importTxt" placeholder="1 Sol Ring&#10;1 Arcane Signet&#10;..."></textarea>
+    <div class="row"><button id="doImport" class="on">Add to current deck</button></div>
+    ${msg?`<p class="${msg.startsWith('Error')?'err':'mute'}">${esc(msg)}</p>`:''}</div>`;
+  return html;
+}
+
+// ---------- Rating (bracket + effectiveness + synergy) ----------
+// Bracket names/limits follow the Commander Brackets beta update of 14 Dec 2026.
+const BR = {
+  1:['Exhibition','Theme-first and very casual. No Game Changers, two-card combos, multiple extra turns or mass land denial.'],
+  2:['Battlecruiser','Slower, incremental games. No Game Changers, two-card combos, multiple extra turns or mass land denial.'],
+  3:['Clash','More power and disruption. Up to 3 Game Changers (none of them permanent fast mana), no two-card combos, no multiple extra turns, no mass land denial.'],
+  4:['High-Power','Explosive, well-tuned decks. Up to 6 Game Changers (up to 3 permanent fast mana). Combos and extra turns allowed. No mass land denial.'],
+  5:['Unlimited','No restrictions. Includes cEDH, but is not limited to it.']
+};
+// Permanent fast mana Game Changers (approximate list, used for the Bracket 3/4 limits)
+const FAST = new Set(['Ancient Tomb','Chrome Mox','Grim Monolith','Mana Vault','Mana Crypt','Mox Diamond','Mox Opal','Mox Amber','Gemstone Caverns']);
+const MLD = new Set(['Armageddon','Ravages of War','Catastrophe','Jokulhaups','Obliterate','Decree of Annihilation','Devastation','Ruination','Cataclysm','Tectonic Break','Global Ruin']);
+const THEMES = [
+  {k:'+1/+1 counters', re:/\+1\/\+1 counter|proliferate/},
+  {k:'Tokens', re:/create (a|an|two|three|four|x|\d+)[^.]*token|populate/},
+  {k:'Sacrifice / death triggers', re:/sacrifice|dies\b|whenever .* dies/},
+  {k:'Graveyard', re:/graveyard|\bmill\b|surveil|flashback|escape/},
+  {k:'Reanimation', re:/return [^.]*from (your|a) graveyard to the battlefield/},
+  {k:'Lifegain', re:/gain \d+ life|gains? life|lifelink/},
+  {k:'Artifacts', re:/artifact|treasure|clue|food/},
+  {k:'Enchantments', re:/enchantment|constellation|aura/},
+  {k:'Spells matter', re:/instant or sorcery|whenever you cast|noncreature spell/},
+  {k:'Enter-the-battlefield / blink', re:/enters the battlefield|enters under|exile [^.]*then return/},
+  {k:'Landfall / lands', re:/landfall|land enters|additional land|put [^.]*land card/},
+  {k:'Equipment / auras', re:/equip|attach/},
+  {k:'Combat triggers', re:/whenever [^.]*attacks|attacking creature|combat damage to a player/},
+];
+let gcSet = null;
+let rate = {key:'', loading:false, error:'', res:null, sugg:[], swapLoading:false, swapErr:''};
+
+async function loadGC(){
+  if(gcSet) return;
+  try{ const c=JSON.parse(localStorage.getItem('mtggc')); if(c && c.n && c.n.length && Date.now()-c.t<6048e5){ gcSet=new Set(c.n); return; } }catch(e){}
+  let url = '/cards/search?q='+encodeURIComponent('is:gamechanger')+'&unique=cards', names=[];
+  while(url){ const r = await sf(url); (r.data||[]).forEach(x=>names.push(x.name)); url = r.has_more ? r.next_page : null; }
+  if(!names.length) throw new Error("Couldn't load the Game Changers list from Scryfall.");
+  gcSet = new Set(names);
+  try{ localStorage.setItem('mtggc', JSON.stringify({t:Date.now(), n:names})); }catch(e){}
+}
+// Older saved cards don't have rules text yet: fetch it once.
+async function enrich(d){
+  const need = d.cards.filter(c=>c.txt===undefined).map(c=>c.name);
+  if(d.commander && d.commander.txt===undefined) need.push(d.commander.name);
+  for(let i=0;i<need.length;i+=75){
+    const chunk = need.slice(i,i+75);
+    const r = await sf('/cards/collection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifiers:chunk.map(n=>({name:n}))})});
+    for(const c of r.data||[]){
+      const t = oracleOf(c);
+      d.cards.filter(x=>x.name===c.name).forEach(x=>{ x.txt=t; x.cmc=c.cmc||0; x.rank=x.rank||c.edhrec_rank||null; });
+      if(d.commander && d.commander.name===c.name){ d.commander.txt=t; d.commander.cmc=c.cmc||0; }
+    }
+    (r.not_found||[]).forEach(n=>{ d.cards.filter(x=>x.name===n.name).forEach(x=>{x.txt='';x.cmc=0;}); if(d.commander&&d.commander.name===n.name){d.commander.txt='';} });
+  }
+  if(need.length) save();
+}
+function classify(c){
+  if(c.cat && c.cat!=='other') return c.cat;
+  const t=(c.txt||'').toLowerCase();
+  if(/Land/.test(c.type||'')) return 'lands';
+  if(/(destroy|exile) all (creatures|nonland|permanents|artifacts|enchantments)|all creatures get -/.test(t)) return 'wipes';
+  if(/\{t\}: add|add \{[wubrgc]|search your library for (a|up to \w+) (basic )?lands?|put a land card/.test(t)) return 'ramp';
+  if(/draws? (a|two|three|four|x|\d+) cards?/.test(t)) return 'draw';
+  if(/(destroy|exile) target|deals? \d+ damage to (any target|target creature)|counter target spell|return target [^.]* to its owner's hand/.test(t)) return 'removal';
+  return 'other';
+}
+const median = a => { const s=a.slice().sort((x,y)=>x-y), m=s.length>>1; return s.length? (s.length%2?s[m]:(s[m-1]+s[m])/2) : null; };
+const r1 = x => Math.round(x*10)/10;
+const clamp = (x,a,b) => Math.max(a,Math.min(b,x));
+
+function compute(d){
+  const cards=d.cards, n=total(d), q=c=>c.qty||1;
+  const sum = f => cards.filter(f).reduce((a,c)=>a+q(c),0);
+  const kind = new Map(cards.map(c=>[c,classify(c)]));
+  const have = {}; ['lands','ramp','draw','removal','wipes'].forEach(k=>have[k]=sum(c=>kind.get(c)===k));
+  const nonland = cards.filter(c=>kind.get(c)!=='lands');
+
+  // ----- Bracket -----
+  const gcAll = cards.concat(d.commander?[{name:d.commander.name,qty:1}]:[]).filter(c=>gcSet.has(c.name));
+  const gcN = gcAll.reduce((a,c)=>a+q(c),0);
+  const fastN = gcAll.filter(c=>FAST.has(c.name)).reduce((a,c)=>a+q(c),0);
+  const extra = cards.filter(c=>/extra turn/i.test(c.txt||''));
+  const mld = cards.filter(c=>MLD.has(c.name) || /(destroy|exile|sacrifice) (all|each|every) (nonbasic )?lands?\b/i.test(c.txt||''));
+  const tutors = nonland.filter(c=>/search your library for/i.test(c.txt||'') && !/basic land|land card|a land|forest|plains|island|swamp|mountain/i.test(c.txt||''));
+  let b=2, why=[];
+  if(gcN>0){ b=Math.max(b,3); why.push(`${gcN} Game Changer${gcN>1?'s':''}: ${gcAll.map(c=>c.name).join(', ')}`); }
+  else why.push('No Game Changers found');
+  if(gcN>3){ b=Math.max(b,4); why.push('More than 3 Game Changers pushes you past Bracket 3'); }
+  if(fastN>0){ b=Math.max(b,4); why.push(`Permanent fast mana Game Changer${fastN>1?'s':''} (not allowed in Bracket 3)`); }
+  if(gcN>6 || fastN>3){ b=5; why.push('Exceeds the Bracket 4 Game Changer limits (6 total, 3 fast mana)'); }
+  if(mld.length){ b=5; why.push('Mass land denial ('+mld.map(c=>c.name).join(', ')+') is only allowed in Bracket 5'); }
+  if(extra.length>=2){ b=Math.max(b,4); why.push(`${extra.length} extra-turn cards (more than one is Bracket 4+)`); }
+  else if(extra.length===1) why.push('1 extra-turn card (fine in lower brackets)');
+  if(d.combos){ b=Math.max(b,4); why.push('You marked that the deck has two-card infinite combos (Bracket 4+)'); }
+  if(d.cedh){ b=5; why.push('You marked it as a no-limits / cEDH deck'); }
+
+  // ----- Effectiveness -----
+  const T = TARGETS;
+  const landScore = 1 - clamp(Math.abs(have.lands-36)/10,0,1);
+  const structure = 0.2*landScore + 0.25*Math.min(1,have.ramp/T.ramp) + 0.25*Math.min(1,have.draw/T.draw) + 0.2*Math.min(1,have.removal/T.removal) + 0.1*Math.min(1,have.wipes/T.wipes);
+  const cmcs = nonland.flatMap(c=>Array(q(c)).fill(c.cmc||0));
+  const avg = cmcs.length ? cmcs.reduce((a,x)=>a+x,0)/cmcs.length : 0;
+  const curve = 1 - clamp(Math.abs(avg-3)-0.5,0,2.5)/2.5;
+  const ranks = nonland.map(c=>c.rank).filter(Boolean);
+  const med = median(ranks);
+  const power = (ranks.length>=5) ? (med<=300?1:clamp(1-Math.log10(med/300)/Math.log10(15000/300),0,1)) : 0.5;
+  const eff = r1(10*(0.5*structure + 0.15*curve + 0.35*power));
+  const tips = [];
+  if(have.lands<34) tips.push(`Only ${have.lands} lands. Most decks want about 35 to 38.`);
+  if(have.lands>39) tips.push(`${have.lands} lands is a lot. Consider trimming a few.`);
+  for(const k of ['ramp','draw','removal','wipes']) if(have[k]<T[k]) tips.push(`${LABELS[k]}: ${have[k]}/${T[k]}. Add ${T[k]-have[k]} more.`);
+  if(avg>3.6) tips.push(`Average mana value is ${avg.toFixed(1)}, which is on the high side.`);
+  if(avg && avg<2.2) tips.push(`Average mana value is ${avg.toFixed(1)}, very low. The deck may run out of power late.`);
+
+  // ----- Synergy -----
+  const cmdTxt = ((d.commander&&d.commander.txt)||'').toLowerCase();
+  const support = new Set(['ramp','draw','removal','wipes']);
+  const core = nonland.filter(c=>!support.has(kind.get(c)));
+  const coreN = core.reduce((a,c)=>a+q(c),0);
+  const tests = [];   // {k, fn}
+  THEMES.filter(t=>t.re.test(cmdTxt)).forEach(t=>tests.push({k:t.k, fn:c=>t.re.test((c.txt||'').toLowerCase())}));
+  const subs = d.commander&&d.commander.type&&d.commander.type.includes('—') ? d.commander.type.split('—').pop().trim().split(/\s+/) : [];
+  subs.filter(s=>s.length>2 && cmdTxt.includes(s.toLowerCase())).forEach(s=>tests.push({k:s+' tribal', fn:c=>(c.type||'').includes(s) || (c.txt||'').toLowerCase().includes(s.toLowerCase())}));
+  (d.theme||'').split(',').map(s=>s.trim().toLowerCase()).filter(s=>s.length>2).forEach(s=>{ const st=playstyle(s); tests.push({k:'Your theme: '+s, fn: st ? (c=>styleTest(st,c)) : (c=>(c.txt||'').toLowerCase().includes(s)||(c.type||'').toLowerCase().includes(s))}); });
+  const have2 = new Set(tests.map(t=>t.k));
+  THEMES.map(t=>({t,n:core.filter(c=>t.re.test((c.txt||'').toLowerCase())).length})).filter(x=>x.n>=6 && !have2.has(x.t.k)).sort((a,b)=>b.n-a.n).slice(0,2)
+    .forEach(x=>tests.push({k:x.t.k, fn:c=>x.t.re.test((c.txt||'').toLowerCase())}));
+  // Mana, card draw, fixing and cost reducers support every deck, so they never count against synergy
+  const NEUTRAL = /add \{|adds? (one|two|three) mana|search your library|put [^.]*land[^.]*onto the battlefield|untap target|\bdraws? (a|two|three|x|\d+) cards?|cost \{?\d?\}? ?less|you may play an additional land|treasure|scry|surveil|look at the top/;
+  const isNeutral = c => c.name===(d.commander&&d.commander.name) || NEUTRAL.test((c.txt||'').toLowerCase());
+  const coreS = core.filter(c=>!isNeutral(c));
+  const coreSN = coreS.reduce((a,c)=>a+q(c),0);
+  let syn=null, off=[], themeInfo=[];
+  if(coreN>=8 && coreSN>0 && tests.length){
+    const on = coreS.filter(c=>tests.some(t=>t.fn(c)));
+    const onN = on.reduce((a,c)=>a+q(c),0);
+    syn = r1(10*Math.min(1,(onN/coreSN)/0.6));
+    off = coreS.filter(c=>!tests.some(t=>t.fn(c))).map(c=>c.name).slice(0,8);
+    themeInfo = tests.map(t=>({k:t.k, n:core.filter(t.fn).reduce((a,c)=>a+q(c),0)}));
+  }
+  // ----- Suggested cuts -----
+  const keep = new Set(d.keep||[]);
+  const cuts = nonland.filter(c=>c.name!==(d.commander&&d.commander.name) && !keep.has(c.name)).map(c=>{
+    const kd = kind.get(c), why = []; let score = 0;
+    if(tests.length && coreS.includes(c) && !tests.some(t=>t.fn(c))){ score += 3; why.push("doesn't match any of your themes"); }
+    if(['ramp','draw','removal','wipes'].includes(kd) && have[kd] > T[kd]+2){ score += 2.5; why.push(`you have ${have[kd]} ${LABELS[kd].toLowerCase()} cards and only need about ${T[kd]}`); }
+    if((c.cmc||0)>=6 && avg>3.4){ score += 1; why.push(`expensive (mana value ${c.cmc}) in a deck that already runs high`); }
+    if(!score) return null;
+    if(c.rank){ score += Math.min(c.rank/6000, 2.5); if(c.rank>8000) why.push(`rarely played (EDHREC #${c.rank.toLocaleString()})`); } else score += 1.2;
+    return {name:c.name, score, why:why.join('; ')};
+  }).filter(Boolean).sort((a,b)=>b.score-a.score).slice(0,8);
+  const short = ['ramp','draw','removal','wipes'].filter(k=>have[k]<T[k]);
+  return {n, b, why, gcN, tutors:tutors.length, extra:extra.length, eff, power, med, avg, have, tips, syn, off, themeInfo, coreN, structure, cuts, short};
+}
+async function runRating(){
+  const d = deck(); rate.key = rateKey(d); rate.loading = true; rate.error=''; render();
+  try{ await loadGC(); await enrich(d); rate.res = compute(d); }
+  catch(e){ rate.res=null; rate.error='Error: '+e.message; }
+  rate.loading = false; render();
+}
+function rateKey(d){ return [d.id,total(d),d.cards.map(c=>c.name+c.qty).join(','),d.commander&&d.commander.name,d.combos,d.cedh,d.theme,(d.keep||[]).join()].join('|'); }
+const lab = v => v>=8?'Excellent':v>=6?'Strong':v>=4?'Decent':'Needs work';
+const barH = v => `<div class="bar ${v>=8?'done':''}" style="margin:6px 0"><i style="width:${v*10}%"></i></div>`;
+
+function vRating(){
+  const d = deck();
+  if(!d.cards.length) return `<p class="mute">Add some cards to your deck first, then come back for a rating.</p>`;
+  const key = rateKey(d);
+  if(rate.key!==key && !rate.loading) setTimeout(runRating,0);
+  let html = `<div class="box"><b>Tell me what the deck can do</b>
+    <label class="li"><input type="checkbox" data-opt="combos" ${d.combos?'checked':''}><span class="g">Has two-card infinite combos</span></label>
+    <label class="li"><input type="checkbox" data-opt="cedh" ${d.cedh?'checked':''}><span class="g">Built to win as fast as possible (cEDH / no limits)</span></label>
+    <div class="mute" style="font-size:13px;margin-top:6px">I can't detect combos or your intent automatically, so these two tick-boxes feed into the bracket.</div></div>`;
+  if(rate.loading) html += `<p class="mute">Analyzing your deck…</p>`;
+  if(rate.error) html += `<p class="err">${esc(rate.error)}</p><button id="rerate">Try again</button>`;
+  const r = rate.res;
+  if(!r || rate.key!==key) return html;
+  const [bn, bd] = BR[r.b];
+  html += `<div class="score brk"><div class="mute">Estimated bracket</div><div class="big">Bracket ${r.b}: ${esc(bn)}</div>
+    <div style="margin:6px 0">${esc(bd)}</div>
+    <ul class="tight">${r.why.map(w=>`<li>${esc(w)}</li>`).join('')}</ul>
+    ${r.b<=3 && r.power>=0.75 ? '<div class="mute">Your card quality is high for this bracket, so it may play at the top end of it.</div>':''}
+    ${r.b===2 ? '<div class="mute">If this deck is purely theme-first with no optimization, Bracket 1 may fit better.</div>':''}
+    </div>`;
+  html += `<div class="scores" style="margin-top:10px">
+    <div class="score"><div class="mute">Overall effectiveness</div><div class="big">${r.eff}<small>/10</small></div>${barH(r.eff)}<div>${lab(r.eff)}</div></div>
+    <div class="score"><div class="mute">Synergy</div>${r.syn===null?`<div class="big">–</div><div class="mute" style="font-size:13px">Need 8+ non-support cards and a clear theme</div>`:`<div class="big">${r.syn}<small>/10</small></div>${barH(r.syn)}<div>${lab(r.syn)}</div>`}</div></div>`;
+  if(r.n<99) html += `<p class="mute" style="font-size:13px">Based on ${r.n}/99 cards. Scores will move as you finish the deck.</p>`;
+  html += `<h2>Effectiveness: what's holding it back</h2><div class="box">`+
+    (r.tips.length?`<ul class="tight">${r.tips.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>`:'<div>Nothing major. The balance looks solid.</div>')+
+    `<div class="mute" style="font-size:13px;margin-top:6px">Based on card balance (lands, ramp, draw, removal, wipes), mana curve and how popular your cards are on EDHREC.</div></div>`;
+  if(r.syn!==null){
+    html += `<h2>Synergy: themes found</h2><div class="box"><ul class="tight">${r.themeInfo.map(t=>`<li>${esc(t.k)}: ${t.n} cards</li>`).join('')}</ul>`+
+      (r.off.length?`<div style="margin-top:8px"><b>Cards outside these themes</b><div class="mute">${r.off.map(esc).join(', ')}</div><div class="mute" style="font-size:13px;margin-top:4px">This is not a cut list. It only shows cards the themes above don't cover, so keep anything you need for your plan. Add a keyword to the theme box on the Commander tab and the list will update.</div></div>`:'')+
+      `<div class="mute" style="font-size:13px;margin-top:6px">Themes come from your commander's text, your own theme keywords and your most common card types. Ramp, draw and removal are treated as neutral.</div></div>`;
+  }
+  html += `<h2>Suggested cuts</h2><div class="box">` +
+    (r.cuts.length ? `<ul class="tight">${r.cuts.map(c=>`<li><b>${esc(c.name)}</b> <span class="mute">${esc(c.why)}</span> <button class="small" data-keep="${esc(c.name)}">Keep</button></li>`).join('')}</ul>`
+                   : `<div>Nothing stands out. Every card fits a theme or fills a needed role.</div>`) +
+    `<div class="mute" style="font-size:13px;margin-top:6px">Weakest first, judged on theme fit, whether you already have enough of that role, mana cost and how popular the card is. Press Keep on anything you need for your plan and it won't be suggested again.</div>` +
+    ((deck().keep||[]).length ? `<div class="mute" style="font-size:13px;margin-top:6px">Protected: ${deck().keep.map(k=>`${esc(k)} <button class="small" data-unkeep="${esc(k)}">Unprotect</button>`).join(' · ')}</div>` : '') +
+    `</div>`;
+  const dn = new Set(deck().cards.map(c=>c.name));
+  const sg = (rate.sugg||[]).filter(x=>!dn.has(x.card.name));
+  html += `<h2>Better cards to swap in</h2><div class="box">` +
+    (r.short.length ? `<div>Short on: ${r.short.map(k=>`${LABELS[k]} (${r.have[k]}/${TARGETS[k]})`).join(', ')}</div>` : '') +
+    (rate.swapErr ? `<p class="err">${esc(rate.swapErr)}</p>` : '') +
+    `<button id="swaps" ${rate.swapLoading?'disabled':''}>${rate.swapLoading?'Searching…':sg.length?'Refresh suggestions':'Find cards to swap in'}</button>` +
+    `<div class="mute" style="font-size:13px;margin-top:6px">Popular cards in your commander's colors that fit your ticked themes, plus ones for any role you're short on. Pair them with the cuts above.</div>` +
+    (sg.length ? `<div class="grid" style="margin-top:10px">${sg.map(x=>cardTile(x.card,x.cat)).join('')}</div>` : '') + `</div>`;
+  html += `<p class="mute" style="font-size:13px">These ratings are estimates from card text and Scryfall data, not official. Brackets describe how a deck plays, so talk to your table. Rules used: Commander Brackets update, 14 Dec 2026.</p>`;
+  return html;
+}
+
+// ---------- Actions ----------
+async function searchCommander(){
+  const q = nameQuery($('#cmdQ').value); if(!q) return;
+  clearTimeout(suggTimer); suggCards=[]; cmdText=$('#cmdQ').value;
+  msg='Searching…'; render();
+  try{
+    const r = await sf(`/cards/search?q=${encodeURIComponent(q)}&order=edhrec&unique=cards`);
+    cmdResults = (r.data||[]).slice(0,12); msg = cmdResults.length?'':'No commanders found.';
+  }catch(e){ msg='Error: '+e.message; }
+  render();
+}
+async function runSwaps(){
+  const d=deck(), c=d.commander, r=rate.res; if(!c||!r) return;
+  rate.swapLoading=true; rate.swapErr=''; render();
+  try{
+    await loadFit();
+    const base = `f:commander id<=${c.ci.join('').toLowerCase()||'c'} -!"${c.name}" `, fit = commanderFit().q;
+    const have = new Set(d.cards.map(x=>x.name)), seen = new Set(), out = [];
+    const grab = async (q, cat, max)=>{
+      const res = await sf(`/cards/search?q=${encodeURIComponent(q)}&order=edhrec&unique=cards`);
+      let n=0;
+      for(const x of res.data||[]){ if(have.has(x.name)||seen.has(x.name)) continue; seen.add(x.name); out.push({card:x, cat}); if(++n>=max) break; }
+      return n;
+    };
+    for(const k of r.short){
+      const n = fit ? await grab(base+CATS[k].q+' '+fit, k, 3) : 0;
+      if(n<2) await grab(base+CATS[k].q, k, 3-n);
+    }
+    await grab(base+(fit||''), 'x', 8);
+    rate.sugg = out.slice(0,12);
+    if(!rate.sugg.length) rate.swapErr='No suggestions found. Try ticking fewer themes on the Discover tab, or adding more keywords.';
+  }catch(e){ rate.swapErr='Error: '+e.message; }
+  rate.swapLoading=false; render();
+}
+async function importList(){
+  const lines = $('#importTxt').value.split('\n').map(l=>l.trim()).filter(l=>l && !/^(\/\/|#|sideboard|deck|commander)/i.test(l));
+  const items = lines.map(l=>{ const m=l.match(/^(\d+)x?\s+(.+?)(\s+\([A-Za-z0-9]+\).*)?$/); return m?{qty:+m[1],name:m[2].split(' // ')[0]}:{qty:1,name:l.replace(/\s+\([A-Za-z0-9]+\).*$/,'')}; });
+  if(!items.length){ msg='Paste a decklist first.'; render(); return; }
+  msg='Importing…'; render();
+  try{
+    let added=0, missing=[];
+    for(let i=0;i<items.length;i+=75){
+      const chunk = items.slice(i,i+75);
+      const r = await sf('/cards/collection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifiers:chunk.map(x=>({name:x.name}))})});
+      for(const c of r.data||[]){
+        const it = chunk.find(x=>x.name.toLowerCase()===c.name.split(' // ')[0].toLowerCase()); const q = it?it.qty:1;
+        for(let k=0;k<(isBasic(c.name)?q:1);k++) addCard(c,'x'); added++;
+      }
+      (r.not_found||[]).forEach(n=>missing.push(n.name));
+    }
+    msg = `Added ${added} cards.` + (missing.length?` Not found: ${missing.join(', ')}`:'');
+  }catch(e){ msg='Error: '+e.message; }
+  render();
+}
+function copy(text, note){ navigator.clipboard.writeText(text).then(()=>{msg=note;render();}).catch(()=>{prompt('Copy this:',text);}); }
+
+// ---------- Events ----------
+document.addEventListener('click', async e=>{
+  const t = e.target.closest('button,a'); if(!t) return;
+  if(t.dataset.tab){ view=t.dataset.tab; msg=''; render(); return; }
+  if(t.id==='cmdGo') return searchCommander();
+  if(t.dataset.pick){
+    pickCommander(cmdResults.find(x=>x.id===t.dataset.pick)); return;
+  }
+  if(t.dataset.sugg){ pickCommander(suggCards.find(x=>x.id===t.dataset.sugg)); return; }
+  if(t.dataset.cat && t.dataset.add===undefined) return runDisc(t.dataset.cat);
+  if(t.id==='more') return runDisc(disc.cat,true);
+  if(t.id==='swaps') return runSwaps();
+  if(t.dataset.keep){ const d=deck(); d.keep=(d.keep||[]).concat(t.dataset.keep); save(); render(); return; }
+  if(t.dataset.unkeep){ const d=deck(); d.keep=(d.keep||[]).filter(x=>x!==t.dataset.unkeep); save(); render(); return; }
+  if(t.dataset.add){
+    const c = disc.cards.concat(find.cards).concat((rate.sugg||[]).map(x=>x.card)).find(x=>x.id===t.dataset.add); if(c){ addCard(c,t.dataset.cat); render(); } return;
+  }
+  if(t.dataset.rm){ const d=deck(); d.cards=d.cards.filter(c=>c.name!==t.dataset.rm); save(); render(); return; }
+  if(t.id==='copyList'){ const d=deck(); copy((d.commander?'Commander\n1 '+d.commander.name+'\n\nDeck\n':'')+d.cards.map(c=>c.qty+' '+c.name).join('\n'),'Decklist copied.'); return; }
+  if(t.id==='copyBuy'){ copy(deck().cards.filter(c=>!c.owned).map(c=>c.qty+' '+c.name).join('\n'),'Shopping list copied.'); return; }
+  if(t.id==='allOwned'){ deck().cards.forEach(c=>c.owned=true); save(); render(); return; }
+  if(t.id==='delDeck'){ if(confirm('Delete this deck?')){ S.decks=S.decks.filter(d=>d.id!==S.cur); if(!S.decks.length) S.decks.push(newDeck('My first deck')); S.cur=S.decks[0].id; save(); render(); } return; }
+  if(t.id==='doImport') return importList();
+  if(t.id==='rerate'){ rate.key=''; render(); return; }
+  if(t.id==='newDeck'){ const d=newDeck('New deck '+(S.decks.length+1)); S.decks.push(d); S.cur=d.id; view='commander'; cmdResults=[]; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; save(); render(); }
+});
+document.addEventListener('change', e=>{
+  const t=e.target;
+  if(t.dataset.fit){ const d=deck(); d.off=(d.off||[]).filter(x=>x!==t.dataset.fit); if(!t.checked) d.off.push(t.dataset.fit); save(); disc.error=''; runDisc(disc.cat); }
+  if(t.id==='deckSel'){ S.cur=+t.value||t.value; disc={cat:'top',cards:[],next:null,loading:false,error:'',key:''}; msg=''; save(); render(); }
+  if(t.dataset.own){ const c=deck().cards.find(c=>c.name===t.dataset.own); if(c){ c.owned=t.checked; save(); render(); } }
+  if(t.dataset.opt){ deck()[t.dataset.opt]=t.checked; save(); render(); }
+  if(t.id==='deckName'){ deck().name=t.value||'Untitled'; save(); renderNav(); }
+  if(t.id==='theme'){ deck().theme=t.value; disc.key=''; disc.error=''; save(); }
+});
+document.addEventListener('input', e=>{ if(e.target.id==='cmdQ') onType(e.target.value); if(e.target.id==='findQ') onFind(e.target.value); });
+document.addEventListener('keydown', e=>{ if(e.key==='Enter' && e.target.id==='cmdQ') searchCommander(); });
+$('#newDeck').addEventListener('click',()=>{});  // handled by delegated listener above
+
+// ---------- Hover to magnify (mouse / trackpad) ----------
+const zoom = $('#zoom');
+function hideZoom(){ zoom.style.display='none'; zoom.removeAttribute('src'); }
+function zoomSrc(el){
+  const img = el.closest('.card img, .cmd img');
+  if(img) return img.src;
+  const row = el.closest('.li .g');          // card names on the Deck and Checklist tabs
+  if(!row) return '';
+  const c = deck().cards.find(x=>row.textContent===(x.qty>1?x.qty+'× ':'')+x.name);
+  return c ? c.img : '';
+}
+function placeZoom(e){
+  const w=zoom.offsetWidth, h=zoom.offsetHeight, gap=20;
+  let x = e.clientX+gap;
+  if(x+w > innerWidth-8) x = e.clientX-gap-w;   // flip to the left near the right edge
+  zoom.style.left = Math.max(8,x)+'px';
+  zoom.style.top = Math.max(8, Math.min(e.clientY-h/2, innerHeight-h-8))+'px';
+}
+document.addEventListener('pointerover', e=>{
+  if(e.pointerType==='touch') return;
+  const src = zoomSrc(e.target).replace('/small/','/normal/');   // sharper version
+  if(!src) return hideZoom();
+  zoom.src = src; zoom.style.display='block'; placeZoom(e);
+});
+document.addEventListener('pointermove', e=>{ if(zoom.style.display==='block') placeZoom(e); });
+document.documentElement.addEventListener('pointerleave', hideZoom);
+addEventListener('scroll', hideZoom, {passive:true});
+
+render();
+</script>
+</body>
+</html>
